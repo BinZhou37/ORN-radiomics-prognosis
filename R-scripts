@@ -1,0 +1,334 @@
+library(rlang)
+library(pbapply)
+library(tidyverse)
+library(data.table)
+library(reshape2)
+library(openxlsx)
+library(mice)
+library(VIM)
+library(ggplot2)
+library(lattice)
+library(corrplot)
+library(pheatmap)
+library(RColorBrewer)
+library(circlize)
+library(scales)
+library(caret)
+library(mlr3)
+library(cvms)
+library(gbm)
+library(extraTrees)
+library(adabag)
+library(kknn)
+library(e1071)
+library(naivebayes)
+library(xgboost)
+library(kernelshap)
+library(fastshap)
+library(shapviz)
+library(iml)
+library(ingredients)
+library(DALEX)
+library(shapper)
+library(survival)
+library(riskRegression)
+library(rms)
+library(ResourceSelection)
+library(DynNom)
+library(survey)
+library(pROC)
+library(plotROC)
+library(rmda)
+library(dcurves)
+library(tableone)
+library(table1)
+library(autoReg)
+library(ROSE)
+library(DMwR)
+library(foreign)
+library(Hmisc)
+library(Formula)
+library(SparseM)
+library(Cairo)
+CairoFonts(regular = "Arial")
+
+
+setwd("E:\\")
+
+
+dataset_numbers <- c(1, 2, 3)
+
+model_colors <- c(
+  Logistic = "#E41A1C",  
+  SVM = "#377EB8",      
+  GBM = "#4DAF4A",      
+  RF = "#984EA3",        
+  Xgboost = "#FF7F00",  
+  KNN = "#A65628"       
+)
+
+
+for (dataset_num in dataset_numbers) {
+  
+  cat(paste("Processing dataset", dataset_num, "...\n"))
+  
+  dev_file <- paste0("dev", dataset_num, ".csv")
+  vad_file <- paste0("vad", dataset_num, ".csv")
+  
+  ###########################data reading#########################################################
+  traindata = read.csv(dev_file, header = T, encoding = "GBK")
+  testdata = read.csv(vad_file, header = T, encoding = "GBK")
+  
+  # Variable factorization 
+  traindata$Result = factor(traindata$Result, levels = c(0,1), labels = c('No','Yes'))
+  testdata$Result = factor(testdata$Result, levels = c(0,1), labels = c('No','Yes'))
+  
+  dev = traindata
+  vad = testdata
+  x   = dev
+  
+  #####################################################################################
+  # LASSO for variable selection
+  #####################################################################################
+  library(glmnet)
+  lassodata = x
+  lassodata = as.data.frame(lapply(lassodata, function(x) {
+    if(is.factor(x)) as.numeric(x) else x
+  }))
+  set.seed(42)
+  lassox = as.matrix(lassodata[,c(2:ncol(lassodata))])
+  lassoy = data.matrix(lassodata[,1])
+  fit    = glmnet(lassox, lassoy, family = "binomial", intercept = T, alpha = 1)
+  
+ 
+  CairoPDF(paste0("lasso_", dataset_num, ".pdf"), 5, 5)
+  plot(fit, xvar = "lambda", label = FALSE, lwd = 2)
+  dev.off()
+  
+  lasso.cv = cv.glmnet(x = lassox, y = lassoy, family = "binomial", nfold = 10, intercept = T, alpha = 1)
+  
+  CairoPDF(paste0("lasso.cv_", dataset_num, ".pdf"), 5, 5)   # 
+  plot(lasso.cv, lwd = 2)
+  abline(v = log(c(lasso.cv$lambda.min, lasso.cv$lambda.1se)), lty = "dashed", lwd = 2)
+  dev.off()
+  
+  
+  
+  best_lambda <- lasso.cv$lambda.min
+  best_model  <- glmnet(lassox, lassoy, alpha = 1, lambda = best_lambda)
+  coef        <- coef(best_model)
+  index       <- which(coef != 0)
+  actCoef     <- coef[index]
+  lassovar    <- row.names(coef)[index]
+  lassocoef   <- data.frame(var = lassovar, coef = actCoef)
+  write.csv(lassocoef, paste0("lasso_ceof_", dataset_num, ".csv"), row.names = F)
+  
+  optimal_lambda   <- lasso.cv$lambda.1se
+  model_coef       <- coef(best_model, s = optimal_lambda)
+  selected_features<- rownames(model_coef)[which(model_coef != 0)]
+  selected_features<- selected_features[-1]
+  feature_importance<- as.matrix(model_coef)[selected_features, ]
+  sorted_idx       <- order(abs(feature_importance), decreasing = FALSE)
+  sorted_importance<- feature_importance[sorted_idx]
+  
+  # # Directed feature importance
+  # CairoPDF(paste0("feature_importance_directional_", dataset_num, ".pdf"), width = 7, height = 5)   # 
+  # barplot(sorted_importance, horiz = TRUE, las = 1,
+  #         col = ifelse(sorted_importance > 0, "tomato", "steelblue"),
+  #         xlab = "Coefficient Value", main = "Impact Direction")
+  # dev.off()
+  
+  # # Absolute feature importance
+  # CairoPDF(paste0("feature_importance_absolute_", dataset_num, ".pdf"), width = 7, height = 5)   # 
+  # barplot(abs(sorted_importance), horiz = TRUE, las = 1,
+  #         col = "tomato", xlab = "Absolute Coefficient Value",
+  #         main = "Importance Ranking")
+  # dev.off()
+  
+  write.table(data.frame(Biomarker = selected_features, Coefficient = feature_importance),
+              paste0("selected_biomarkers_", dataset_num, ".txt"),
+              sep = "\t", quote = FALSE, row.names = FALSE)
+  
+  lassovar <- lassovar[-1]
+  var      <- c("Result", lassovar)
+  dev      <- traindata[, var]
+  vad      <- testdata[, var]
+  
+  #####################################################################################
+  # Machine learning model training
+  #####################################################################################
+  models      = c("glm", "svmRadial", "gbm", "extraTrees", "xgbTree", "kknn")
+  models_names = list(Logistic = "glm", SVM = "svmRadial", GBM = "gbm",
+                      RF = "extraTrees", Xgboost = "xgbTree", KNN = "kknn")
+  
+  glm.tune.grid  = NULL
+  svm.tune.grid  = expand.grid(sigma = c(0.1, 0.01, 0.001), C = c(0.1, 0.5))
+  gbm.tune.grid  = expand.grid(n.trees = 100, interaction.depth = c(2, 3),
+                               shrinkage = c(0.1, 0.01), n.minobsinnode = 5)
+  rf.tune.grid   = expand.grid(mtry = c(2:5), numRandomCuts = 3)
+  xgb.tune.grid  = expand.grid(nrounds = 10, max_depth = c(3:5), eta = c(0.1, 0.01, 0.001),
+                               gamma = 0.5, colsample_bytree = 0.5, min_child_weight = 1, subsample = 0.6)
+  knn.tune.grid  = expand.grid(kmax = c(3:15), distance = 1, kernel = "optimal")
+  
+  Tune_table = list(glm = glm.tune.grid, svmRadial = svm.tune.grid,
+                    gbm = gbm.tune.grid, extraTrees = rf.tune.grid,
+                    xgbTree = xgb.tune.grid, kknn = knn.tune.grid)
+  
+  train_probe = data.frame(Result = dev$Result)
+  test_probe  = data.frame(Result = vad$Result)
+  
+  ML_calss_model = list()
+  set.seed(520)
+  train.control <- trainControl(method = 'repeatedcv', number = 10, repeats = 5,
+                                classProbs = TRUE, summaryFunction = twoClassSummary)
+  
+  pb = txtProgressBar(min = 0, max = length(models), style = 3)
+  for (i in seq_along(models)) {
+    model <- models[i]
+    model_name <- names(models_names)[which(models_names == model)]
+    set.seed(52)
+    fit = train(Result ~ ., data = dev, tuneGrid = Tune_table[[model]],
+                metric = 'ROC', method = model, trControl = train.control)
+    train_Pro = predict(fit, newdata = dev, type = 'prob')
+    test_Pro  = predict(fit, newdata = vad, type = 'prob')
+    train_probe[[model_name]] <- train_Pro$Yes
+    test_probe[[model_name]]  <- test_Pro$Yes
+    ML_calss_model[[model_name]] = fit
+    setTxtProgressBar(pb, i)
+  }
+  close(pb)
+  
+  #####################################################################################
+  # Calibration / ROC / DCA
+  #####################################################################################
+  datalist = list(Train = train_probe, Test = test_probe)
+  cutpoint = 10
+  
+  for (newdata_tt in names(datalist)) {
+    newdata = datalist[[newdata_tt]]
+    
+    formula = as.formula(paste0("Result ~ ", paste(colnames(newdata)[2:ncol(newdata)], collapse = " + ")))
+    trellis.par.set(caretTheme())
+    cal_obj = calibration(formula, data = newdata, class = 'Yes', cuts = cutpoint)
+    caldata = na.omit(as.data.frame(cal_obj$data))
+    
+   
+    Calibrat_plot = ggplot(caldata, aes(x = midpoint, y = Percent,
+                                        group = calibModelVar, color = calibModelVar)) +
+      geom_point(size = 1) + geom_line(linewidth = 0.65) +
+      geom_abline(slope = 1, intercept = 0, colour = "black", linetype = 'dotdash') +
+      xlab("Bin Midpoint") + ylab("Observed Event Percentage") +
+      theme_bw() +
+      theme(plot.title = element_text(hjust = 0.5, size = 15, face = "bold"),
+            axis.text = element_text(size = 12, face = "bold"),
+            legend.position = c(0.9, 0.3), legend.background = element_blank(),
+            axis.title = element_text(size = 12, face = "bold"),
+            panel.border = element_rect(colour = "black", linewidth = 1),
+            panel.background = element_blank()) +
+      scale_color_manual(values = model_colors, name = "Model") 
+    
+    ## 
+    CairoPDF(paste0(newdata_tt, "Calibration_", dataset_num, ".pdf"), 5, 5)   # 
+    print(Calibrat_plot)
+    dev.off()
+    
+    ROC_list = list(); ROC_label = list(); Evaluation_metrics = data.frame()
+    for (model_name in names(models_names)) {
+      ROC  = roc(response = newdata$Result, predictor = newdata[, model_name])
+      AUC  = round(auc(ROC), 3)
+      CI   = ci.auc(ROC)
+      label= paste0(model_name, " (AUC=", sprintf("%0.3f", AUC),
+                    ",95%CI:", sprintf("%0.3f", CI[1]), "-", sprintf("%0.3f", CI[3]), ")")
+      bestp= ROC$thresholds[which.max(ROC$sensitivities + ROC$specificities - 1)]
+      predlab = factor(ifelse(newdata[, model_name] > bestp, "Yes", "No"))
+      cm = confusionMatrix(predlab, newdata$Result, positive = "Yes", mode = "everything")
+      
+      Evaluation_metrics = rbind(Evaluation_metrics,
+                                 data.frame(Model = model_name, Threshold = bestp,
+                                            Accuracy  = sprintf("%0.3f", cm$overall["Accuracy"]),
+                                            Sensitivity = sprintf("%0.3f", cm$byClass["Sensitivity"]),
+                                            Specificity = sprintf("%0.3f", cm$byClass["Specificity"]),
+                                            Precision   = sprintf("%0.3f", cm$byClass["Precision"]),
+                                            F1          = sprintf("%0.3f", cm$byClass["F1"])))
+      ROC_label[[model_name]] = label
+      ROC_list[[model_name]]  = ROC
+    }
+    write.csv(Evaluation_metrics, paste0(newdata_tt, "_Evaluation_metrics_", dataset_num, ".csv"), row.names = FALSE)
+    
+  
+    ROC_plot = pROC::ggroc(ROC_list, size = 1.5, legacy.axes = TRUE) +
+      theme_bw() +
+      labs(title = 'ROC curve') +
+      theme(plot.title = element_text(hjust = 0.5, size = 15, face = "bold"),
+            axis.text = element_text(size = 12, face = "bold"),
+            legend.title = element_blank(),
+            legend.text = element_text(size = 12, face = "bold"),
+            legend.position = c(0.7, 0.25),
+            legend.background = element_blank(),
+            axis.title = element_text(size = 12, face = "bold"),
+            panel.border = element_rect(colour = "black", linewidth = 1),
+            panel.background = element_blank()) +
+      geom_segment(aes(x = 0, y = 0, xend = 1, yend = 1), colour = 'grey', linetype = 'dotdash') +
+      scale_color_manual(values = model_colors, breaks = names(models_names), labels = unlist(ROC_label))
+    
+    CairoPDF(paste0(newdata_tt, "_ROC_", dataset_num, ".pdf"), 7, 7)   # 
+    print(ROC_plot)
+    dev.off()
+    
+    ## DCA
+    dca_data = newdata
+    dca_data$Result = ifelse(dca_data$Result == "Yes", 1, 0)
+    DCA_list = list()
+    for (model_name in names(models_names)) {
+      dca_formula = as.formula(paste("Result ~", model_name))
+      set.seed(123)
+      dca_curvers = decision_curve(dca_formula, data = dca_data,
+                                   study.design = "cohort", bootstraps = 50)
+      DCA_list[[model_name]] = dca_curvers
+    }
+    dca = setNames(DCA_list, names(DCA_list))
+    
+
+    CairoPDF(paste0(newdata_tt, "DCA_", dataset_num, ".pdf"), 7, 7)   # 
+    dca_colors <- model_colors[names(dca)]
+    
+    print(plot_decision_curve(dca, curve.names = names(models_names),
+                              cost.benefit.axis = FALSE,
+                              confidence.intervals = "none",
+                              col = dca_colors,  
+                              lwd = 2,
+                              legend.position = "topright") +
+            theme(plot.title = element_text(hjust = 0.5, size = 15, face = "bold"),
+                  axis.text = element_text(size = 12, face = "bold"),
+                  legend.title = element_blank(),
+                  legend.text = element_text(size = 12, face = "bold"),
+                  legend.background = element_blank(),
+                  axis.title = element_text(size = 12, face = "bold"),
+                  panel.border = element_rect(colour = "black", linewidth = 1),
+                  panel.background = element_blank()))
+    dev.off()
+    
+    write.csv(dca_data, paste0(newdata_tt, "_PRplot_", dataset_num, ".csv"), row.names = FALSE)
+  }
+  
+  #####################################################################################
+  # Brier & C-index
+  #####################################################################################
+  library(rms)
+  for (tt in c("Train", "Test")) {
+    probe = read.csv(paste0(tt, "_PRplot_", dataset_num, ".csv"))
+    brierdata = data.frame()
+    for (modelnames in colnames(probe)[2:ncol(probe)]) {
+      fit = glm(Result ~ ., family = binomial, data = probe[, c("Result", modelnames)])
+      cindex = rcorr.cens(probe[, modelnames], probe$Result)
+      brier  = mean((probe[, modelnames] - as.numeric(probe$Result))^2)
+      brierdata = rbind(brierdata,
+                        data.frame(model = modelnames,
+                                   Brierscore = as.numeric(brier),
+                                   cindex     = as.numeric(cindex[1])))
+    }
+    write.csv(brierdata, paste0("Brier_Cindex_", tolower(tt), "_", dataset_num, ".csv"), row.names = FALSE)
+  }
+  
+  cat(paste("Dataset", dataset_num, "processing completed!\n\n"))
+}
